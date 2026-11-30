@@ -3199,6 +3199,80 @@ public sealed class StorageBackendTests
     }
 
     [Fact]
+    public async Task Repository_ResumesLegacyRangeStageWithNoStoredLimit()
+    {
+        await using var fixture = await ScanFixture.CreateAsync();
+        var first = await fixture.Repository.BeginScanAsync(fixture.Drive);
+        await first.InsertFilesAsync(
+            [
+                new StorageFileRecord
+                {
+                    ScanId = first.ScanId,
+                    Name = "old.bin",
+                    FullPath = Path.Combine(
+                        fixture.ScanRoot,
+                        "old.bin"),
+                    ParentPath = fixture.ScanRoot,
+                    SizeBytes = 10,
+                    AllocatedSizeBytes = 10,
+                    CreatedUtc = DateTimeOffset.UtcNow,
+                    ModifiedUtc = DateTimeOffset.UtcNow,
+                    AccessedUtc = DateTimeOffset.UtcNow,
+                    Attributes = (long)FileAttributes.Normal,
+                    Extension = ".bin",
+                    Category = "Other",
+                    Tag = "Other",
+                },
+            ],
+            CancellationToken.None);
+        await first.CompleteAsync(
+            1,
+            1,
+            10,
+            0,
+            CancellationToken.None,
+            10);
+        await first.DisposeAsync();
+
+        var latest = await fixture.Repository.BeginScanAsync(fixture.Drive);
+        await latest.CompleteAsync(
+            0,
+            1,
+            0,
+            0,
+            CancellationToken.None,
+            0);
+        await latest.DisposeAsync();
+
+        await using (var connection = new SqliteConnection(
+                         $"Data Source={fixture.Repository.DatabasePath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE ScanRuns
+                SET Status = $pruning,
+                    PruneStage = $stage,
+                    PruneCursor = 0,
+                    PruneLimit = 0
+                WHERE Id = $id
+                """;
+            command.Parameters.AddWithValue(
+                "$pruning",
+                (int)StorageScanStatus.Pruning);
+            command.Parameters.AddWithValue("$stage", 2);
+            command.Parameters.AddWithValue("$id", first.ScanId.ToString("N"));
+            Assert.Equal(1, await command.ExecuteNonQueryAsync());
+        }
+
+        await fixture.Repository.PruneHistoryAsync();
+
+        Assert.Null(await fixture.Repository.GetScanAsync(first.ScanId));
+        Assert.NotNull(
+            await fixture.Repository.GetScanAsync(latest.ScanId));
+    }
+
+    [Fact]
     public async Task Repository_CompactsAndEnablesIncrementalVacuum()
     {
         await using var fixture = await ScanFixture.CreateAsync();
