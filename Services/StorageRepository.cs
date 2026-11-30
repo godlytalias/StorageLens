@@ -6935,9 +6935,22 @@ public sealed class StorageRepository
         SqliteConnection.ClearAllPools();
         await using var guard =
             await OpenConnectionAsync(cancellationToken);
-        if (!await TryCheckpointTruncateAsync(
+        bool checkpointed;
+        try
+        {
+            checkpointed = await TryCheckpointTruncateAsync(
                 guard,
-                cancellationToken))
+                cancellationToken);
+        }
+        catch (SqliteException exception) when (
+            IsBusyOrLocked(exception))
+        {
+            Trace.TraceWarning(
+                $"Storage index EOF trim was skipped because the checkpoint is busy: {exception.Message}");
+            return false;
+        }
+
+        if (!checkpointed)
         {
             Trace.TraceWarning(
                 "Storage index compaction could not trim its file because the WAL checkpoint was still busy.");
@@ -6947,11 +6960,30 @@ public sealed class StorageRepository
         await using (var begin = guard.CreateCommand())
         {
             begin.CommandText = "BEGIN IMMEDIATE;";
-            await begin.ExecuteNonQueryAsync(cancellationToken);
+            try
+            {
+                await begin.ExecuteNonQueryAsync(cancellationToken);
+            }
+            catch (SqliteException exception) when (
+                IsBusyOrLocked(exception))
+            {
+                Trace.TraceWarning(
+                    $"Storage index EOF trim was skipped because SQLite is busy: {exception.Message}");
+                return false;
+            }
         }
 
         try
         {
+            var walPath = DatabasePath + "-wal";
+            if (File.Exists(walPath) &&
+                new FileInfo(walPath).Length != 0)
+            {
+                Trace.TraceWarning(
+                    "Storage index EOF trim was skipped because a writer recreated the WAL before the trim lock.");
+                return false;
+            }
+
             var pageSize = await ReadPragmaInt64Async(
                 guard,
                 "page_size",
@@ -7017,6 +7049,12 @@ public sealed class StorageRepository
     {
         var code = unchecked((uint)exception.HResult) & 0xFFFF;
         return code is 32 or 33 or 1224;
+    }
+
+    private static bool IsBusyOrLocked(SqliteException exception)
+    {
+        var primary = exception.SqliteErrorCode & 0xFF;
+        return primary is 5 or 6;
     }
 
     public async Task<IndexHealthResult> CheckHealthAsync(
