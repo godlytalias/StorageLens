@@ -3317,6 +3317,49 @@ public sealed class StorageBackendTests
     }
 
     [Fact]
+    public async Task Repository_CompactionDoesNotFailWithMappedReader()
+    {
+        await using var fixture = await ScanFixture.CreateAsync();
+        SqliteConnection.ClearAllPools();
+        var originalLength =
+            new FileInfo(fixture.Repository.DatabasePath).Length;
+        await using (var file = new FileStream(
+                         fixture.Repository.DatabasePath,
+                         FileMode.Open,
+                         FileAccess.Write,
+                         FileShare.Read))
+        {
+            file.SetLength(
+                checked(originalLength + 64L * 1024 * 1024));
+        }
+
+        await using var mapped = new SqliteConnection(
+            $"Data Source={fixture.Repository.DatabasePath};Pooling=False");
+        await mapped.OpenAsync();
+        await using (var mappedCommand = mapped.CreateCommand())
+        {
+            mappedCommand.CommandText = """
+                PRAGMA mmap_size=134217728;
+                SELECT COUNT(*) FROM ScanRuns;
+                """;
+            await mappedCommand.ExecuteNonQueryAsync();
+        }
+
+        Assert.True(await fixture.Repository.CompactIfBeneficialAsync(
+            minimumReclaimableBytes: 0,
+            minimumReclaimableFraction: 0));
+
+        await using var health = new SqliteConnection(
+            $"Data Source={fixture.Repository.DatabasePath}");
+        await health.OpenAsync();
+        await using var command = health.CreateCommand();
+        command.CommandText = "PRAGMA quick_check(1)";
+        Assert.Equal(
+            "ok",
+            await command.ExecuteScalarAsync());
+    }
+
+    [Fact]
     public async Task Repository_IdlePruneRespectsIndexingLock()
     {
         await using var fixture = await ScanFixture.CreateAsync();

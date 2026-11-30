@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Data.Sqlite;
 using StorageLens.Models;
 
@@ -6635,7 +6636,6 @@ public sealed class StorageRepository
             await PruneHistoryCoreAsync(
                 completedScansPerDrive: 1,
                 cancellationToken);
-            long logicalBytes;
             await using (var connection =
                          await OpenConnectionAsync(cancellationToken))
             {
@@ -6659,14 +6659,9 @@ public sealed class StorageRepository
                 }
 
                 await CompactConnectionAsync(connection, cancellationToken);
-                logicalBytes = checked(
-                    await ReadPragmaInt64Async(
-                        connection,
-                        "page_count",
-                        cancellationToken) * pageSize);
             }
 
-            TrimDatabaseToLogicalSize(logicalBytes);
+            await TrimDatabaseToLogicalSizeAsync(cancellationToken);
         }
         finally
         {
@@ -6775,7 +6770,6 @@ public sealed class StorageRepository
                 return false;
             }
 
-            long logicalBytes;
             await using (var connection =
                          await OpenConnectionAsync(cancellationToken))
             {
@@ -6810,14 +6804,9 @@ public sealed class StorageRepository
                 }
 
                 await CompactConnectionAsync(connection, cancellationToken);
-                logicalBytes = checked(
-                    await ReadPragmaInt64Async(
-                        connection,
-                        "page_count",
-                        cancellationToken) * pageSize);
             }
 
-            TrimDatabaseToLogicalSize(logicalBytes);
+            await TrimDatabaseToLogicalSizeAsync(cancellationToken);
             return true;
         }
         finally
@@ -6940,27 +6929,94 @@ public sealed class StorageRepository
         }
     }
 
-    private void TrimDatabaseToLogicalSize(long logicalBytes)
+    private async Task<bool> TrimDatabaseToLogicalSizeAsync(
+        CancellationToken cancellationToken)
     {
         SqliteConnection.ClearAllPools();
-        using var stream = new FileStream(
-            DatabasePath,
-            FileMode.Open,
-            FileAccess.Write,
-            FileShare.ReadWrite | FileShare.Delete,
-            4096,
-            FileOptions.None);
-        if (stream.Length < logicalBytes)
+        await using var guard =
+            await OpenConnectionAsync(cancellationToken);
+        if (!await TryCheckpointTruncateAsync(
+                guard,
+                cancellationToken))
         {
-            throw new IOException(
-                "The compacted database file is smaller than SQLite's logical page map.");
+            Trace.TraceWarning(
+                "Storage index compaction could not trim its file because the WAL checkpoint was still busy.");
+            return false;
         }
 
-        if (stream.Length != logicalBytes)
+        await using (var begin = guard.CreateCommand())
         {
-            stream.SetLength(logicalBytes);
-            stream.Flush(flushToDisk: true);
+            begin.CommandText = "BEGIN IMMEDIATE;";
+            await begin.ExecuteNonQueryAsync(cancellationToken);
         }
+
+        try
+        {
+            var pageSize = await ReadPragmaInt64Async(
+                guard,
+                "page_size",
+                CancellationToken.None);
+            var pageCount = await ReadPragmaInt64Async(
+                guard,
+                "page_count",
+                CancellationToken.None);
+            var logicalBytes = checked(pageCount * pageSize);
+            try
+            {
+                using var stream = new FileStream(
+                    DatabasePath,
+                    FileMode.Open,
+                    FileAccess.Write,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    4096,
+                    FileOptions.None);
+                if (stream.Length < logicalBytes)
+                {
+                    Trace.TraceWarning(
+                        $"Storage index EOF trim was skipped because the file length {stream.Length} is smaller than SQLite's logical length {logicalBytes}.");
+                    return false;
+                }
+
+                if (stream.Length > logicalBytes)
+                {
+                    stream.SetLength(logicalBytes);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                return true;
+            }
+            catch (IOException exception) when (
+                IsMappedOrLockedFileError(exception))
+            {
+                Trace.TraceWarning(
+                    $"Storage index EOF trim was skipped because the file is still mapped or locked: {exception.Message}");
+                return false;
+            }
+        }
+        finally
+        {
+            await using var rollback = guard.CreateCommand();
+            rollback.CommandText = "ROLLBACK;";
+            await rollback.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+    }
+
+    private static async Task<bool> TryCheckpointTruncateAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+        await using var reader =
+            await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) &&
+               reader.GetInt32(0) == 0;
+    }
+
+    private static bool IsMappedOrLockedFileError(IOException exception)
+    {
+        var code = unchecked((uint)exception.HResult) & 0xFFFF;
+        return code is 32 or 33 or 1224;
     }
 
     public async Task<IndexHealthResult> CheckHealthAsync(
@@ -7004,7 +7060,7 @@ public sealed class StorageRepository
         command.CommandText = """
             PRAGMA temp_store=MEMORY;
             PRAGMA cache_size=-32768;
-            PRAGMA mmap_size=134217728;
+            PRAGMA mmap_size=0;
             PRAGMA analysis_limit=400;
             PRAGMA synchronous=NORMAL;
             PRAGMA journal_size_limit=67108864;
