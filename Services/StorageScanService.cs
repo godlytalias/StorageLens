@@ -476,7 +476,7 @@ public sealed class StorageScanService
                 maximumFileSize: 256L * 1024 * 1024);
             await _repository.PruneHistoryWhenIdleAsync(
                 completedScansPerDrive: 1,
-                maximumRuns: 1,
+                maximumRuns: 2,
                 cancellationToken: maintenanceBudget.Token);
             await _repository.ReclaimPrunedPagesWhenIdleAsync(
                 cancellationToken: maintenanceBudget.Token);
