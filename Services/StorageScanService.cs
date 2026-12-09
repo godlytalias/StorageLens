@@ -476,7 +476,7 @@ public sealed class StorageScanService
                 maximumFileSize: 256L * 1024 * 1024);
             await _repository.PruneHistoryWhenIdleAsync(
                 completedScansPerDrive: 1,
-                maximumRuns: 1,
+                maximumRuns: 2,
                 cancellationToken: maintenanceBudget.Token);
             await _repository.ReclaimPrunedPagesWhenIdleAsync(
                 cancellationToken: maintenanceBudget.Token);
@@ -486,7 +486,7 @@ public sealed class StorageScanService
         {
             warning = AppendWarning(
                 warning,
-                "The index is complete; the remaining duplicate analysis will resume during idle indexing.");
+                "The index is complete; remaining duplicate analysis and history pruning will resume during idle indexing.");
         }
         catch (Exception exception) when (
             exception is not OperationCanceledException)

@@ -165,7 +165,7 @@ public sealed partial class StorageIndexBackgroundTask : IBackgroundTask
         {
             await AppServices.Repository.PruneHistoryWhenIdleAsync(
                 completedScansPerDrive: 1,
-                maximumRuns: 1,
+                maximumRuns: 4,
                 cancellationToken: maintenanceBudget.Token);
             if (maintenanceBudget.IsCancellationRequested)
             {

@@ -2763,7 +2763,7 @@ public sealed class StorageBackendTests
                 await using var versionCommand = connection.CreateCommand();
                 versionCommand.CommandText =
                     "SELECT Version FROM SchemaVersion WHERE Id = 1";
-                Assert.Equal(11L, (long)(await versionCommand.ExecuteScalarAsync())!);
+                Assert.Equal(12L, (long)(await versionCommand.ExecuteScalarAsync())!);
 
                 await using var rowCommand = connection.CreateCommand();
                 rowCommand.CommandText = """
@@ -2815,7 +2815,7 @@ public sealed class StorageBackendTests
                     FROM SchemaVersion
                     WHERE Id = 1;
                     """;
-                Assert.Equal(11L, (long)(await command.ExecuteScalarAsync())!);
+                Assert.Equal(12L, (long)(await command.ExecuteScalarAsync())!);
                 command.CommandText = """
                     SELECT name
                     FROM sqlite_master
@@ -2870,7 +2870,7 @@ public sealed class StorageBackendTests
             command.CommandText =
                 "SELECT Version FROM SchemaVersion WHERE Id = 1;";
             Assert.Equal(
-                11L,
+                12L,
                 (long)(await command.ExecuteScalarAsync())!);
             command.CommandText = """
                 SELECT COUNT(*)
@@ -2921,7 +2921,7 @@ public sealed class StorageBackendTests
             command.CommandText =
                 "SELECT Version FROM SchemaVersion WHERE Id = 1;";
             Assert.Equal(
-                11L,
+                12L,
                 (long)(await command.ExecuteScalarAsync())!);
             command.CommandText = """
                 SELECT COUNT(*)
@@ -2936,11 +2936,52 @@ public sealed class StorageBackendTests
     }
 
     [Fact]
+    public async Task Repository_MigratesVersionElevenWithPruneRange()
+    {
+        await using var fixture = await ScanFixture.CreateAsync();
+        await using (var connection = new SqliteConnection(
+                         $"Data Source={fixture.Repository.DatabasePath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                ALTER TABLE ScanRuns DROP COLUMN PruneLimit;
+                UPDATE SchemaVersion SET Version = 11 WHERE Id = 1;
+                """;
+            await command.ExecuteNonQueryAsync();
+        }
+
+        SqliteConnection.ClearAllPools();
+        var migrated = new StorageRepository(
+            fixture.Repository.DatabasePath);
+        await migrated.InitializeAsync();
+        await using (var connection = new SqliteConnection(
+                         $"Data Source={migrated.DatabasePath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT
+                    (SELECT Version
+                     FROM SchemaVersion
+                     WHERE Id = 1),
+                    (SELECT COUNT(*)
+                     FROM pragma_table_info('ScanRuns')
+                     WHERE name = 'PruneLimit')
+                """;
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(12, reader.GetInt64(0));
+            Assert.Equal(1, reader.GetInt64(1));
+        }
+    }
+
+    [Fact]
     public async Task Repository_PrunesStaleRunAcrossMultipleChunks()
         {
             await using var fixture = await ScanFixture.CreateAsync();
             var first = await fixture.Repository.BeginScanAsync(fixture.Drive);
-            const int fileCount = 10_050;
+            const int fileCount = 250_050;
             var records = new List<StorageFileRecord>();
             for (var index = 0; index < fileCount; index++)
             {
@@ -3158,9 +3199,95 @@ public sealed class StorageBackendTests
     }
 
     [Fact]
+    public async Task Repository_ResumesLegacyRangeStageWithNoStoredLimit()
+    {
+        await using var fixture = await ScanFixture.CreateAsync();
+        var first = await fixture.Repository.BeginScanAsync(fixture.Drive);
+        await first.InsertFilesAsync(
+            [
+                new StorageFileRecord
+                {
+                    ScanId = first.ScanId,
+                    Name = "old.bin",
+                    FullPath = Path.Combine(
+                        fixture.ScanRoot,
+                        "old.bin"),
+                    ParentPath = fixture.ScanRoot,
+                    SizeBytes = 10,
+                    AllocatedSizeBytes = 10,
+                    CreatedUtc = DateTimeOffset.UtcNow,
+                    ModifiedUtc = DateTimeOffset.UtcNow,
+                    AccessedUtc = DateTimeOffset.UtcNow,
+                    Attributes = (long)FileAttributes.Normal,
+                    Extension = ".bin",
+                    Category = "Other",
+                    Tag = "Other",
+                },
+            ],
+            CancellationToken.None);
+        await first.CompleteAsync(
+            1,
+            1,
+            10,
+            0,
+            CancellationToken.None,
+            10);
+        await first.DisposeAsync();
+
+        var latest = await fixture.Repository.BeginScanAsync(fixture.Drive);
+        await latest.CompleteAsync(
+            0,
+            1,
+            0,
+            0,
+            CancellationToken.None,
+            0);
+        await latest.DisposeAsync();
+
+        await using (var connection = new SqliteConnection(
+                         $"Data Source={fixture.Repository.DatabasePath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE ScanRuns
+                SET Status = $pruning,
+                    PruneStage = $stage,
+                    PruneCursor = 0,
+                    PruneLimit = 0
+                WHERE Id = $id
+                """;
+            command.Parameters.AddWithValue(
+                "$pruning",
+                (int)StorageScanStatus.Pruning);
+            command.Parameters.AddWithValue("$stage", 2);
+            command.Parameters.AddWithValue("$id", first.ScanId.ToString("N"));
+            Assert.Equal(1, await command.ExecuteNonQueryAsync());
+        }
+
+        await fixture.Repository.PruneHistoryAsync();
+
+        Assert.Null(await fixture.Repository.GetScanAsync(first.ScanId));
+        Assert.NotNull(
+            await fixture.Repository.GetScanAsync(latest.ScanId));
+    }
+
+    [Fact]
     public async Task Repository_CompactsAndEnablesIncrementalVacuum()
     {
         await using var fixture = await ScanFixture.CreateAsync();
+        SqliteConnection.ClearAllPools();
+        var originalLength =
+            new FileInfo(fixture.Repository.DatabasePath).Length;
+        await using (var file = new FileStream(
+                         fixture.Repository.DatabasePath,
+                         FileMode.Open,
+                         FileAccess.Write,
+                         FileShare.Read))
+        {
+            file.SetLength(
+                checked(originalLength + 64L * 1024 * 1024));
+        }
 
         Assert.True(await fixture.Repository.CompactIfBeneficialAsync(
             minimumReclaimableBytes: 0,
@@ -3178,6 +3305,58 @@ public sealed class StorageBackendTests
         Assert.Equal(
             0L,
             (long)(await command.ExecuteScalarAsync())!);
+        command.CommandText = "PRAGMA page_size";
+        var pageSize = Convert.ToInt64(
+            await command.ExecuteScalarAsync());
+        command.CommandText = "PRAGMA page_count";
+        var pageCount = Convert.ToInt64(
+            await command.ExecuteScalarAsync());
+        Assert.Equal(
+            checked(pageSize * pageCount),
+            new FileInfo(fixture.Repository.DatabasePath).Length);
+    }
+
+    [Fact]
+    public async Task Repository_CompactionDoesNotFailWithMappedReader()
+    {
+        await using var fixture = await ScanFixture.CreateAsync();
+        SqliteConnection.ClearAllPools();
+        var originalLength =
+            new FileInfo(fixture.Repository.DatabasePath).Length;
+        await using (var file = new FileStream(
+                         fixture.Repository.DatabasePath,
+                         FileMode.Open,
+                         FileAccess.Write,
+                         FileShare.Read))
+        {
+            file.SetLength(
+                checked(originalLength + 64L * 1024 * 1024));
+        }
+
+        await using var mapped = new SqliteConnection(
+            $"Data Source={fixture.Repository.DatabasePath};Pooling=False");
+        await mapped.OpenAsync();
+        await using (var mappedCommand = mapped.CreateCommand())
+        {
+            mappedCommand.CommandText = """
+                PRAGMA mmap_size=134217728;
+                SELECT COUNT(*) FROM ScanRuns;
+                """;
+            await mappedCommand.ExecuteNonQueryAsync();
+        }
+
+        Assert.True(await fixture.Repository.CompactIfBeneficialAsync(
+            minimumReclaimableBytes: 0,
+            minimumReclaimableFraction: 0));
+
+        await using var health = new SqliteConnection(
+            $"Data Source={fixture.Repository.DatabasePath}");
+        await health.OpenAsync();
+        await using var command = health.CreateCommand();
+        command.CommandText = "PRAGMA quick_check(1)";
+        Assert.Equal(
+            "ok",
+            await command.ExecuteScalarAsync());
     }
 
     [Fact]

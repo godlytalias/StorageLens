@@ -229,7 +229,7 @@ public partial class App : Application
                 new CancellationTokenSource(TimeSpan.FromSeconds(30));
             await AppServices.Repository.PruneHistoryWhenIdleAsync(
                     completedScansPerDrive: 1,
-                    maximumRuns: 1,
+                    maximumRuns: 4,
                     cancellationToken: maintenanceBudget.Token)
                 .ConfigureAwait(false);
             await AppServices.Repository.ReclaimPrunedPagesWhenIdleAsync(

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Data.Sqlite;
 using StorageLens.Models;
 
@@ -6,13 +7,13 @@ namespace StorageLens.Services;
 public sealed class StorageRepository
 {
     internal const int CurrentScanFormat = 5;
-    private const int CurrentSchemaVersion = 11;
+    private const int CurrentSchemaVersion = 12;
     private const long MinimumGrowthSampleBytes = 1L * 1024 * 1024 * 1024;
     private const long DefaultMinimumReclaimableBytes =
         256L * 1024 * 1024;
     private const double DefaultMinimumReclaimableFraction = 0.20;
     private const int IncrementalVacuumPageBatch = 16_384;
-    private const int PruneChunkSize = 10_000;
+    private const int PruneChunkSize = 250_000;
     private const long MaximumCleanupHistoryRows = 10_000;
     private static readonly TimeSpan CleanupHistoryRetention =
         TimeSpan.FromDays(365);
@@ -105,6 +106,7 @@ public sealed class StorageRepository
                     PhaseStartedUtc INTEGER,
                     PruneStage INTEGER NOT NULL DEFAULT 0,
                     PruneCursor INTEGER NOT NULL DEFAULT 0,
+                    PruneLimit INTEGER NOT NULL DEFAULT 0,
                     PruneStartedUtc INTEGER
                 );
 
@@ -6183,6 +6185,7 @@ public sealed class StorageRepository
             SET Status = $pruning,
                 PruneStage = $stage,
                 PruneCursor = 0,
+                PruneLimit = 0,
                 PruneStartedUtc = $started,
                 ErrorMessage = 'The superseded index generation is being pruned.',
                 OwnerProcessId = NULL,
@@ -6220,11 +6223,12 @@ public sealed class StorageRepository
                 cancellationToken);
         long stageValue;
         long cursor;
+        long limit;
         await using (var state = connection.CreateCommand())
         {
             state.Transaction = transaction;
             state.CommandText = """
-                SELECT PruneStage, PruneCursor
+                SELECT PruneStage, PruneCursor, PruneLimit
                 FROM ScanRuns
                 WHERE Id = $id AND Status = $pruning
                 """;
@@ -6242,11 +6246,37 @@ public sealed class StorageRepository
 
             stageValue = reader.GetInt64(0);
             cursor = reader.GetInt64(1);
+            limit = reader.GetInt64(2);
         }
 
         var stage = (PruneStage)stageValue;
         var nextCursor = cursor;
         var changed = 0;
+        var stageComplete = false;
+        var rangeStage = stage is
+            PruneStage.FileNames or
+            PruneStage.PhysicalFiles or
+            PruneStage.FolderNodes;
+        if (rangeStage && limit == 0)
+        {
+            var bounds = await GetPruneIdBoundsAsync(
+                connection,
+                transaction,
+                GetPruneTableName(stage),
+                run.RunKey,
+                cancellationToken);
+            if (bounds is null)
+            {
+                stageComplete = true;
+            }
+            else
+            {
+                cursor = bounds.Value.MinId - 1;
+                limit = bounds.Value.MaxId;
+                nextCursor = cursor;
+            }
+        }
+
         switch (stage)
         {
             case PruneStage.CleanupCandidates:
@@ -6264,6 +6294,7 @@ public sealed class StorageRepository
                     """,
                     ("$run", run.RunKey),
                     cancellationToken);
+                stageComplete = changed == 0;
                 break;
             case PruneStage.WorkItems:
                 changed = await DeletePruneBatchAsync(
@@ -6280,33 +6311,49 @@ public sealed class StorageRepository
                     """,
                     ("$run", run.RunKey),
                     cancellationToken);
+                stageComplete = changed == 0;
                 break;
             case PruneStage.FileNames:
-                (changed, nextCursor) = await DeletePruneIdBatchAsync(
-                    connection,
-                    transaction,
-                    "FileNames",
-                    run.RunKey,
-                    cursor,
-                    cancellationToken);
+                if (!stageComplete)
+                {
+                    (changed, nextCursor, stageComplete) =
+                        await DeletePruneIdBatchAsync(
+                            connection,
+                            transaction,
+                            "FileNames",
+                            run.RunKey,
+                            cursor,
+                            limit,
+                            cancellationToken);
+                }
                 break;
             case PruneStage.PhysicalFiles:
-                (changed, nextCursor) = await DeletePruneIdBatchAsync(
-                    connection,
-                    transaction,
-                    "PhysicalFiles",
-                    run.RunKey,
-                    cursor,
-                    cancellationToken);
+                if (!stageComplete)
+                {
+                    (changed, nextCursor, stageComplete) =
+                        await DeletePruneIdBatchAsync(
+                            connection,
+                            transaction,
+                            "PhysicalFiles",
+                            run.RunKey,
+                            cursor,
+                            limit,
+                            cancellationToken);
+                }
                 break;
             case PruneStage.FolderNodes:
-                (changed, nextCursor) = await DeletePruneIdBatchAsync(
-                    connection,
-                    transaction,
-                    "FolderNodes",
-                    run.RunKey,
-                    cursor,
-                    cancellationToken);
+                if (!stageComplete)
+                {
+                    (changed, nextCursor, stageComplete) =
+                        await DeletePruneIdBatchAsync(
+                            connection,
+                            transaction,
+                            "FolderNodes",
+                            run.RunKey,
+                            cursor,
+                            limit,
+                            cancellationToken);
+                }
                 break;
             case PruneStage.Issues:
                 changed = await DeletePruneBatchAsync(
@@ -6323,6 +6370,7 @@ public sealed class StorageRepository
                     """,
                     ("$scan", run.ScanId),
                     cancellationToken);
+                stageComplete = changed == 0;
                 break;
             case PruneStage.LegacyFiles:
                 changed = await DeletePruneBatchAsync(
@@ -6339,6 +6387,7 @@ public sealed class StorageRepository
                     """,
                     ("$scan", run.ScanId),
                     cancellationToken);
+                stageComplete = changed == 0;
                 break;
             case PruneStage.LegacyFolders:
                 changed = await DeletePruneBatchAsync(
@@ -6355,28 +6404,31 @@ public sealed class StorageRepository
                     """,
                     ("$scan", run.ScanId),
                     cancellationToken);
+                stageComplete = changed == 0;
                 break;
             default:
                 throw new InvalidDataException(
                     $"Unknown storage prune stage {stageValue}.");
         }
 
-        if (changed > 0)
+        if (!stageComplete)
         {
             await using var update = connection.CreateCommand();
             update.Transaction = transaction;
             update.CommandText = """
                 UPDATE ScanRuns
-                SET PruneCursor = $cursor
+                SET PruneCursor = $cursor,
+                    PruneLimit = $limit
                 WHERE Id = $id AND Status = $pruning
                 """;
             update.Parameters.AddWithValue("$cursor", nextCursor);
+            update.Parameters.AddWithValue("$limit", limit);
             update.Parameters.AddWithValue("$id", run.ScanId);
             update.Parameters.AddWithValue(
                 "$pruning",
                 (int)StorageScanStatus.Pruning);
-            await update.ExecuteNonQueryAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
+            await update.ExecuteNonQueryAsync(CancellationToken.None);
+            await transaction.CommitAsync(CancellationToken.None);
             return false;
         }
 
@@ -6392,13 +6444,14 @@ public sealed class StorageRepository
             delete.Parameters.AddWithValue(
                 "$pruning",
                 (int)StorageScanStatus.Pruning);
-            if (await delete.ExecuteNonQueryAsync(cancellationToken) != 1)
+            if (await delete.ExecuteNonQueryAsync(
+                    CancellationToken.None) != 1)
             {
                 throw new InvalidOperationException(
                     $"The pruned scan run '{run.ScanId}' could not be removed.");
             }
 
-            await transaction.CommitAsync(cancellationToken);
+            await transaction.CommitAsync(CancellationToken.None);
             return true;
         }
 
@@ -6420,7 +6473,8 @@ public sealed class StorageRepository
             advance.CommandText = """
                 UPDATE ScanRuns
                 SET PruneStage = $stage,
-                    PruneCursor = 0
+                    PruneCursor = 0,
+                    PruneLimit = 0
                 WHERE Id = $id AND Status = $pruning
                 """;
             advance.Parameters.AddWithValue("$stage", (int)nextStage);
@@ -6428,10 +6482,10 @@ public sealed class StorageRepository
             advance.Parameters.AddWithValue(
                 "$pruning",
                 (int)StorageScanStatus.Pruning);
-            await advance.ExecuteNonQueryAsync(cancellationToken);
+            await advance.ExecuteNonQueryAsync(CancellationToken.None);
         }
 
-        await transaction.CommitAsync(cancellationToken);
+        await transaction.CommitAsync(CancellationToken.None);
         return false;
     }
 
@@ -6450,44 +6504,52 @@ public sealed class StorageRepository
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private static async Task<(int Changed, long Cursor)> DeletePruneIdBatchAsync(
+    private static async Task<(long MinId, long MaxId)?> GetPruneIdBoundsAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string table,
+        long runKey,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = $"""
+            SELECT MIN(Id), MAX(Id)
+            FROM {table}
+            WHERE RunKey = $run
+            """;
+        command.Parameters.AddWithValue("$run", runKey);
+        await using var reader =
+            await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken) ||
+            reader.IsDBNull(0) ||
+            reader.IsDBNull(1))
+        {
+            return null;
+        }
+
+        return (reader.GetInt64(0), reader.GetInt64(1));
+    }
+
+    private static async Task<(int Changed, long Cursor, bool Complete)>
+        DeletePruneIdBatchAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         string table,
         long runKey,
         long cursor,
+        long limit,
         CancellationToken cancellationToken)
     {
-        long? through = null;
-        await using (var next = connection.CreateCommand())
+        if (cursor >= limit)
         {
-            next.Transaction = transaction;
-            next.CommandText = $"""
-                SELECT MAX(Id)
-                FROM (
-                    SELECT Id
-                    FROM {table} NOT INDEXED
-                    WHERE RunKey = $run
-                      AND Id > $cursor
-                    ORDER BY Id
-                    LIMIT $limit
-                )
-                """;
-            next.Parameters.AddWithValue("$run", runKey);
-            next.Parameters.AddWithValue("$cursor", cursor);
-            next.Parameters.AddWithValue("$limit", PruneChunkSize);
-            var value = await next.ExecuteScalarAsync(cancellationToken);
-            if (value is not null && value != DBNull.Value)
-            {
-                through = Convert.ToInt64(value);
-            }
+            return (0, cursor, true);
         }
 
-        if (!through.HasValue)
-        {
-            return (0, cursor);
-        }
-
+        var remaining = limit - cursor;
+        var through = Math.Min(
+            limit,
+            cursor + Math.Min(remaining, PruneChunkSize));
         await using var delete = connection.CreateCommand();
         delete.Transaction = transaction;
         delete.CommandText = $"""
@@ -6498,10 +6560,22 @@ public sealed class StorageRepository
             """;
         delete.Parameters.AddWithValue("$run", runKey);
         delete.Parameters.AddWithValue("$cursor", cursor);
-        delete.Parameters.AddWithValue("$through", through.Value);
+        delete.Parameters.AddWithValue("$through", through);
         var changed = await delete.ExecuteNonQueryAsync(cancellationToken);
-        return (changed, changed > 0 ? through.Value : cursor);
+        return (changed, through, through >= limit);
     }
+
+    private static string GetPruneTableName(PruneStage stage) =>
+        stage switch
+        {
+            PruneStage.FileNames => "FileNames",
+            PruneStage.PhysicalFiles => "PhysicalFiles",
+            PruneStage.FolderNodes => "FolderNodes",
+            _ => throw new ArgumentOutOfRangeException(
+                nameof(stage),
+                stage,
+                "The prune stage has no row-id range table."),
+        };
 
     private sealed record PruneRun(string ScanId, long RunKey, int Format);
 
@@ -6562,28 +6636,32 @@ public sealed class StorageRepository
             await PruneHistoryCoreAsync(
                 completedScansPerDrive: 1,
                 cancellationToken);
-            await using var connection =
-                await OpenConnectionAsync(cancellationToken);
-            var pageSize = await ReadPragmaInt64Async(
-                connection,
-                "page_size",
-                cancellationToken);
-            var pageCount = await ReadPragmaInt64Async(
-                connection,
-                "page_count",
-                cancellationToken);
-            var freePageCount = await ReadPragmaInt64Async(
-                connection,
-                "freelist_count",
-                cancellationToken);
-            if (!HasSpaceForCompaction(
-                    checked((pageCount - freePageCount) * pageSize)))
+            await using (var connection =
+                         await OpenConnectionAsync(cancellationToken))
             {
-                throw new IOException(
-                    "There is not enough free disk space to compact the local storage index.");
+                var pageSize = await ReadPragmaInt64Async(
+                    connection,
+                    "page_size",
+                    cancellationToken);
+                var pageCount = await ReadPragmaInt64Async(
+                    connection,
+                    "page_count",
+                    cancellationToken);
+                var freePageCount = await ReadPragmaInt64Async(
+                    connection,
+                    "freelist_count",
+                    cancellationToken);
+                if (!HasSpaceForCompaction(
+                        checked((pageCount - freePageCount) * pageSize)))
+                {
+                    throw new IOException(
+                        "There is not enough free disk space to compact the local storage index.");
+                }
+
+                await CompactConnectionAsync(connection, cancellationToken);
             }
 
-            await CompactConnectionAsync(connection, cancellationToken);
+            await TrimDatabaseToLogicalSizeAsync(cancellationToken);
         }
         finally
         {
@@ -6692,39 +6770,43 @@ public sealed class StorageRepository
                 return false;
             }
 
-            await using var connection =
-                await OpenConnectionAsync(cancellationToken);
-            var pageSize = await ReadPragmaInt64Async(
-                connection,
-                "page_size",
-                cancellationToken);
-            var pageCount = await ReadPragmaInt64Async(
-                connection,
-                "page_count",
-                cancellationToken);
-            var freePageCount = await ReadPragmaInt64Async(
-                connection,
-                "freelist_count",
-                cancellationToken);
-            var reclaimableBytes = checked(
-                freePageCount * pageSize);
-            var reclaimableFraction = pageCount > 0
-                ? (double)freePageCount / pageCount
-                : 0;
-            if (reclaimableBytes < minimumReclaimableBytes &&
-                reclaimableFraction < minimumReclaimableFraction)
+            await using (var connection =
+                         await OpenConnectionAsync(cancellationToken))
             {
-                return false;
+                var pageSize = await ReadPragmaInt64Async(
+                    connection,
+                    "page_size",
+                    cancellationToken);
+                var pageCount = await ReadPragmaInt64Async(
+                    connection,
+                    "page_count",
+                    cancellationToken);
+                var freePageCount = await ReadPragmaInt64Async(
+                    connection,
+                    "freelist_count",
+                    cancellationToken);
+                var reclaimableBytes = checked(
+                    freePageCount * pageSize);
+                var reclaimableFraction = pageCount > 0
+                    ? (double)freePageCount / pageCount
+                    : 0;
+                if (reclaimableBytes < minimumReclaimableBytes &&
+                    reclaimableFraction < minimumReclaimableFraction)
+                {
+                    return false;
+                }
+
+                var liveBytes = checked(
+                    (pageCount - freePageCount) * pageSize);
+                if (!HasSpaceForCompaction(liveBytes))
+                {
+                    return false;
+                }
+
+                await CompactConnectionAsync(connection, cancellationToken);
             }
 
-            var liveBytes = checked(
-                (pageCount - freePageCount) * pageSize);
-            if (!HasSpaceForCompaction(liveBytes))
-            {
-                return false;
-            }
-
-            await CompactConnectionAsync(connection, cancellationToken);
+            await TrimDatabaseToLogicalSizeAsync(cancellationToken);
             return true;
         }
         finally
@@ -6847,6 +6929,134 @@ public sealed class StorageRepository
         }
     }
 
+    private async Task<bool> TrimDatabaseToLogicalSizeAsync(
+        CancellationToken cancellationToken)
+    {
+        SqliteConnection.ClearAllPools();
+        await using var guard =
+            await OpenConnectionAsync(cancellationToken);
+        bool checkpointed;
+        try
+        {
+            checkpointed = await TryCheckpointTruncateAsync(
+                guard,
+                cancellationToken);
+        }
+        catch (SqliteException exception) when (
+            IsBusyOrLocked(exception))
+        {
+            Trace.TraceWarning(
+                $"Storage index EOF trim was skipped because the checkpoint is busy: {exception.Message}");
+            return false;
+        }
+
+        if (!checkpointed)
+        {
+            Trace.TraceWarning(
+                "Storage index compaction could not trim its file because the WAL checkpoint was still busy.");
+            return false;
+        }
+
+        await using (var begin = guard.CreateCommand())
+        {
+            begin.CommandText = "BEGIN IMMEDIATE;";
+            try
+            {
+                await begin.ExecuteNonQueryAsync(cancellationToken);
+            }
+            catch (SqliteException exception) when (
+                IsBusyOrLocked(exception))
+            {
+                Trace.TraceWarning(
+                    $"Storage index EOF trim was skipped because SQLite is busy: {exception.Message}");
+                return false;
+            }
+        }
+
+        try
+        {
+            var walPath = DatabasePath + "-wal";
+            if (File.Exists(walPath) &&
+                new FileInfo(walPath).Length != 0)
+            {
+                Trace.TraceWarning(
+                    "Storage index EOF trim was skipped because a writer recreated the WAL before the trim lock.");
+                return false;
+            }
+
+            var pageSize = await ReadPragmaInt64Async(
+                guard,
+                "page_size",
+                CancellationToken.None);
+            var pageCount = await ReadPragmaInt64Async(
+                guard,
+                "page_count",
+                CancellationToken.None);
+            var logicalBytes = checked(pageCount * pageSize);
+            try
+            {
+                using var stream = new FileStream(
+                    DatabasePath,
+                    FileMode.Open,
+                    FileAccess.Write,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    4096,
+                    FileOptions.None);
+                if (stream.Length < logicalBytes)
+                {
+                    Trace.TraceWarning(
+                        $"Storage index EOF trim was skipped because the file length {stream.Length} is smaller than SQLite's logical length {logicalBytes}.");
+                    return false;
+                }
+
+                if (stream.Length > logicalBytes)
+                {
+                    stream.SetLength(logicalBytes);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                return true;
+            }
+            catch (IOException exception) when (
+                IsMappedOrLockedFileError(exception))
+            {
+                Trace.TraceWarning(
+                    $"Storage index EOF trim was skipped because the file is still mapped or locked: {exception.Message}");
+                return false;
+            }
+        }
+        finally
+        {
+            await using var rollback = guard.CreateCommand();
+            rollback.CommandText = "ROLLBACK;";
+            await rollback.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+    }
+
+    private static async Task<bool> TryCheckpointTruncateAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+        await using var reader =
+            await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) &&
+               reader.GetInt32(0) == 0;
+    }
+
+    private static bool IsMappedOrLockedFileError(IOException exception)
+    {
+        var code = unchecked((uint)exception.HResult) & 0xFFFF;
+        return code is 32 or 33 or 1224;
+    }
+
+    private static bool IsBusyOrLocked(SqliteException exception)
+    {
+        var primary = exception.SqliteErrorCode & 0xFF;
+        return primary is 5 or 6;
+    }
+
     public async Task<IndexHealthResult> CheckHealthAsync(
         CancellationToken cancellationToken = default)
     {
@@ -6888,7 +7098,7 @@ public sealed class StorageRepository
         command.CommandText = """
             PRAGMA temp_store=MEMORY;
             PRAGMA cache_size=-32768;
-            PRAGMA mmap_size=134217728;
+            PRAGMA mmap_size=0;
             PRAGMA analysis_limit=400;
             PRAGMA synchronous=NORMAL;
             PRAGMA journal_size_limit=67108864;
@@ -7212,6 +7422,13 @@ public sealed class StorageRepository
                         transaction,
                         cancellationToken);
                     version = 11;
+                    break;
+                case 11:
+                    await EnsurePruneRangeSchemaAsync(
+                        connection,
+                        transaction,
+                        cancellationToken);
+                    version = 12;
                     break;
                 default:
                     throw new InvalidDataException(
@@ -7644,6 +7861,7 @@ public sealed class StorageRepository
             [
                 ("PruneStage", "INTEGER NOT NULL DEFAULT 0"),
                 ("PruneCursor", "INTEGER NOT NULL DEFAULT 0"),
+                ("PruneLimit", "INTEGER NOT NULL DEFAULT 0"),
                 ("PruneStartedUtc", "INTEGER"),
             ],
             cancellationToken);
@@ -7671,6 +7889,17 @@ public sealed class StorageRepository
             DateTimeOffset.UtcNow.AddDays(-35).ToUnixTimeMilliseconds());
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
+
+    private static Task EnsurePruneRangeSchemaAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        CancellationToken cancellationToken) =>
+        EnsureColumnsAsync(
+            connection,
+            transaction,
+            "ScanRuns",
+            [("PruneLimit", "INTEGER NOT NULL DEFAULT 0")],
+            cancellationToken);
 
     private static async Task EnsureFolderGrowthBaselineTableAsync(
         SqliteConnection connection,
